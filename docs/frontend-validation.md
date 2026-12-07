@@ -1,6 +1,43 @@
 # Frontend validation (worker report)
 
-Revision 2. It answers the review of the first delivery. Every check below ran on this worker against the final source and the rebuilt export in `dist/`, unless the text says otherwise.
+Revision 3. It answers the second review (three findings, below); the revision-2 results that follow were re-run where stated. Every check below ran on this worker against the final source and the rebuilt export in `dist/`, unless the text says otherwise.
+
+## Revision 3: review findings
+
+Each finding was reproduced before it was fixed. The same Playwright script, `web/tests/e2e/review-fixture.mjs`, ran against the previously accepted export (from `git archive HEAD dist`) and against the rebuilt one. It uses Chromium 155 headless at 390×844, a fully mocked, launched Sepolia RPC whose slot commitment matches the bundled slot file, and a mocked EIP-6963 wallet that rejects every `eth_sendTransaction`. Nothing reached a real chain and nothing was signed.
+
+| Finding | Before (HEAD export) | Fix | After |
+|---|---|---|---|
+| 304b… Clearing Slot during the availability check still opened the wallet | Reproduced: the old code simulated `buy` and sent `eth_sendTransaction` for the captured slot. A forced second click during the check also started a second check, which sent a second wallet request | `web/src/App.tsx` HangForm (`buy`, `checkSeq`, `inFlight`, `latest`). Each check has a sequence number. Any change to slot field, selection, type, colour, wish or referrer, or leaving the tab, invalidates it. After the read, the captured request is compared with the current form, its blocking reason and `busy` before `run`. While checking, Buy is disabled and the note reads "Checking slot availability…" | With the field cleared mid-check: 0 simulations, 0 wallet requests. A second click during the check: 1 `ornaments()` read. Control (form unchanged): exactly one `buy(4500, 1, 13111342, "", 0x0…0)` simulation and one wallet request |
+| 76f0… The export could pair the old block hash with wishes from a replacement block | Reproduced: `wishCount`/`wishesPage` were read by block number (`0xbb8303`). The file downloaded with the 32×`aa` hash and the replacement block's text | `web/src/chain.ts` `readWishes(client, rt, {number, hash})`. Every read (deadline, policy digest and URI, count and every page) is an `eth_call` at `{blockHash, requireCanonical: true}` (EIP-1898). Afterwards `getBlock(number).hash` must still equal the hash, and the file's timestamp comes from that block. If the hash is refused (error or null result) or is no longer canonical, `BlockChangedError` aborts the download, and `ExportPanel` shows "The confirmed block changed. Refresh and download again." | Two fixture variants (node refuses the stale hash; node ignores the hash and serves the fork): every read carried `{blockHash: 0xaa…, requireCanonical: true}`, there were 0 downloads, and the message was shown. Control without a reorg: one download, hash 0xaa…, text "Warm coats for everyone" |
+| 3548… The phone Connect sheet hid a wallet that had announced itself by EIP-6963 | Reproduced (Chromium with an iPhone user agent): no Review Wallet row when only EIP-6963 announced it | `web/src/wallet/ConnectSheet.tsx` and `open-in.ts`. Named EIP-6963 connectors are always listed. The generic "Browser wallet" row appears only when no named row represents it, and on phones only when `window.ethereum` exists. The "Open in …" links appear only on a phone with no usable provider | EIP-6963 only, and EIP-6963 plus `window.ethereum`: rows [Review Wallet, Coinbase Smart Wallet], and selecting it runs switch → add Sepolia → switch. Phone with no provider: 4 open-in links + Coinbase Smart Wallet. Desktop with no provider: unchanged |
+
+In total, 15/15 checks pass on the rebuilt export. On the HEAD export, every finding check failed.
+
+Public Sepolia RPC support for the EIP-1898 form was checked with curl against the three `network.json` endpoints:
+- All three accept `{blockHash, requireCanonical: true}` for the head block's hash.
+- For an unknown hash, publicnode answers -32001 "block not found" and sentio answers -32000 "header for hash not found". ethpandaops answers `result: null`, which `readerAtHash` treats as a refusal.
+
+Unit tests: `web/tests/export-snapshot.test.ts` adds 4 tests for `readWishes`:
+- all reads are hash-pinned
+- the three kinds of node behaviour during a replacement each end in `BlockChangedError`
+
+`npx vitest run`: 27/27 passed. `npm run typecheck` passed, and `npm run build` passed (14 assets).
+
+Re-run on the rebuilt export:
+- `web/tests/e2e/run.mjs` flows (live public Sepolia reads, mocked wallet): 29/29 passed.
+- `taste.mjs`: 16/16 checks passed at 320, 390 and 1440 wide.
+
+The perf and fixture runs were not repeated. Only the wallet sheet, the Buy note text and the export logic changed; the scene and assets did not.
+
+Better Interface notes for this revision:
+- **Writing:** the new states use the reviewer's exact wording ("Checking slot availability…", "The confirmed block changed. Refresh and download again.").
+- **Accessibility:** the Buy note is the existing `role=status` region, so the checking state is announced.
+- **UI:** the phone sheet no longer shows a dead "Browser wallet" row when no provider exists.
+- No typography, colour or layout changes.
+
+The fixture is a mock. The reorg behaviour of real nodes beyond the curl checks above was not observed live. The phone check ran in Chromium with an iPhone user agent, not WebKit or a real phone.
+
 
 ## What was built
 - `web/` uses Vite 8, React 18, TypeScript, three 0.181.2 and wagmi 3/viem 2. The static export is in `dist/`. It uses a relative base and has 14 assets, about 4.5 MB. `dist/imd-deployment.json` is generated by `web/scripts/emit-manifest.mjs` from `web/deployment/handoff.json` and `network.json`, both copied unchanged from the assignment inputs. It is the app's only runtime source for chain, address, ABI path, RPCs, explorer and walletAddChain.
@@ -21,7 +58,7 @@ Revision 2. It answers the review of the first delivery. Every check below ran o
 ### Build, typecheck, unit tests
 - `npm run build` (`tsc -b` + `vite build` + manifest): passed.
 - `npm run typecheck`: passed.
-- `npx vitest run`: 23/23 passed. This includes `tests/revision.test.ts`, which covers:
+- `npx vitest run` (revision 2): 23/23 passed; 27/27 in revision 3 with `tests/export-snapshot.test.ts`. This includes `tests/revision.test.ts`, which covers:
   - Each exported GLB is decoded (meshopt and quantization), and its Trunk triangles are transformed by the node's world matrix. Every slot-file contact point is checked against them.
     - LOD0: 0 misses out of 10,000 at 2 mm, worst contact 0.52 mm.
     - LOD1: 0 misses out of 10,000, worst contact 0.52 mm. Both LODs use the same 7,016 Trunk triangles.
@@ -110,7 +147,8 @@ Limitations:
 ## Not exercised
 - No real transactions were broadcast, because the contract is unlaunched. Purchases, wishes, claims, refunds, settlement, slot races and reorgs are untested on chain.
 - The cancellation path is unit-tested with a stubbed client, not with a real wallet.
-- The `ornaments(slot)` re-check failure message ("Could not check this slot") is in the code, but no browser test covered it, because Buy cannot be enabled on the unlaunched contract.
+- Buy enabled and the slot re-check were browser-tested only against the mocked launched-contract fixture (`review-fixture.mjs`). The live contract is unlaunched. The re-check failure message ("Could not check this slot") has no browser test.
+- The block-hash-pinned export was tested against a mocked reorg and curl probes of the public RPCs. No live reorg was observed.
 - Not exercised either:
   - two-browser reconciliation
   - real devices

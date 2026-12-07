@@ -1,7 +1,7 @@
 // Contract reads at a confirmed block, transactions reported from their receipts, and the
 // switch-or-add-chain flow. Everything takes the Runtime loaded from imd-deployment.json.
 import {
-  createPublicClient, fallback, http, parseEventLogs,
+  createPublicClient, decodeFunctionResult, encodeFunctionData, fallback, http, parseEventLogs,
   type Address, type Hash, type PublicClient, type TransactionReceipt, type WalletClient,
 } from "viem";
 import { CONFIRMATIONS, PAGE_SIZE, type Runtime } from "./config";
@@ -87,12 +87,58 @@ export async function readAccount(client: PublicClient, rt: Runtime, account: Ad
   return { balance, claimable, contribution, hasWish, slots: slots.map(Number) };
 }
 
-/** Every judged wish at one block, with IDs, for the manual Swarm export. */
-export async function readWishes(client: PublicClient, rt: Runtime, blockNumber: bigint): Promise<Wish[]> {
-  const r = reader(client, rt, blockNumber);
-  const count = await r<bigint>("wishCount");
-  const page = await pageAll<{ author: Address; wish: string }>(r, "wishesPage", count);
-  return page.map((w, id) => ({ id, author: w.author, wish: w.wish }));
+/** The block a snapshot was read at is no longer the canonical block at its height. */
+export class BlockChangedError extends Error {
+  constructor() { super("The confirmed block changed. Refresh and download again."); this.name = "BlockChangedError"; }
+}
+
+/**
+ * Reads pinned to one block by its hash (EIP-1898, requireCanonical), so a replacement block at the
+ * same height can never answer: the node refuses a hash that is unknown or no longer canonical.
+ */
+const readerAtHash = (client: PublicClient, rt: Runtime, blockHash: Hash): Reader => async (fn, args = []) => {
+  const data = encodeFunctionData({ abi: rt.abi, functionName: fn, args } as never);
+  const res: unknown = await client.request({ method: "eth_call", params: [{ to: rt.address, data }, { blockHash, requireCanonical: true }] } as never);
+  // some nodes answer an unknown hash with a null result instead of an error
+  if (typeof res !== "string" || !res.startsWith("0x") || res === "0x") throw new Error(`No result for block ${blockHash}.`);
+  return decodeFunctionResult({ abi: rt.abi, functionName: fn, data: res } as never) as never;
+};
+
+export interface WishSnapshot {
+  blockNumber: bigint; blockHash: Hash; blockTime: bigint;
+  deadline: bigint; judgingPolicySha256: Hash; judgingPolicyURI: string; wishes: Wish[];
+}
+
+/**
+ * Every judged wish in exactly the block identified by `block.hash`, with IDs, for the manual Swarm
+ * export, plus the deadline and policy the file states. The count, every page and those fields are
+ * read at that hash; the hash is checked against the chain's block at that height again after the
+ * last page. Throws BlockChangedError when it is not canonical.
+ */
+export async function readWishes(client: PublicClient, rt: Runtime, block: { number: bigint; hash: Hash }): Promise<WishSnapshot> {
+  const r = readerAtHash(client, rt, block.hash);
+  const canonicalBlock = async () => {
+    const b = await client.getBlock({ blockNumber: block.number });
+    return b.hash?.toLowerCase() === block.hash.toLowerCase() ? b : null;
+  };
+  let fields: [bigint, Hash, string], page: { author: Address; wish: string }[];
+  try {
+    fields = await Promise.all([r<bigint>("deadline"), r<Hash>("judgingPolicySha256"), r<string>("judgingPolicyURI")]);
+    const count = await r<bigint>("wishCount");
+    page = await pageAll<{ author: Address; wish: string }>(r, "wishesPage", count);
+  } catch (e) {
+    // a refused hash usually means a reorg replaced the block: say so rather than show the node's error
+    const still = await canonicalBlock().catch(() => true);
+    if (!still) throw new BlockChangedError();
+    throw e;
+  }
+  const b = await canonicalBlock();
+  if (!b) throw new BlockChangedError();
+  return {
+    blockNumber: block.number, blockHash: block.hash, blockTime: b.timestamp,
+    deadline: fields[0], judgingPolicySha256: fields[1], judgingPolicyURI: fields[2],
+    wishes: page.map((w, id) => ({ id, author: w.author, wish: w.wish })),
+  };
 }
 
 // ---------------------------------------------------------------- transactions

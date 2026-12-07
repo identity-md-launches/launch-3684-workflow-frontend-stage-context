@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useAccount, useConnect, useDisconnect, type Connector } from "wagmi";
 import { WALLET_ICONS } from "./wallet-icons";
-import { OPEN_IN, isMobileBrowser } from "./open-in";
+import { OPEN_IN, hasLegacyProvider, isPhoneBrowser } from "./open-in";
 import { short } from "../lib";
 import { explainError } from "../lib";
 
@@ -9,7 +9,7 @@ const iconSrc = (svg?: string) => (svg ? `data:image/svg+xml;utf8,${encodeURICom
 
 /** The one connect control and its sheet. */
 export function ConnectSheet({ wrongChain, chainName, onSwitch, switching }: { wrongChain: boolean; chainName: string; onSwitch: () => void; switching: boolean }) {
-  const mobile = isMobileBrowser();
+  const phone = isPhoneBrowser();
   const { address, isConnected } = useAccount();
   const { connectors, connect, isPending, variables, error, reset } = useConnect();
   const { disconnect } = useDisconnect();
@@ -27,10 +27,16 @@ export function ConnectSheet({ wrongChain, chainName, onSwitch, switching }: { w
   }, [open]);
   useEffect(() => { if (isConnected) setOpen(false); }, [isConnected]);
 
+  // Wallets that announced themselves by EIP-6963 are always listed, on phones too (a provider can
+  // announce without setting window.ethereum). The generic "Browser wallet" row appears only when a
+  // legacy window.ethereum exists (or, off phones, as the hint to install one) and no named row
+  // already represents it. Phones with no usable provider get the open-in-wallet links instead.
+  const legacy = hasLegacyProvider();
   const named = connectors.some((c) => c.type === "injected" && c.id !== "injected");
   const listed = [...connectors.filter((c) => c.type === "injected"), ...connectors.filter((c) => c.type !== "injected")]
-    .filter((c) => !(c.id === "injected" && named));
-  const label = (c: Connector) => (c.id === "injected" ? "Browser wallet" : c.id === "coinbaseWalletSDK" && mobile ? "Coinbase Smart Wallet" : c.name);
+    .filter((c) => !(c.id === "injected" && (named || (phone && !legacy))));
+  const deepLinks = phone && !legacy && !named;
+  const label = (c: Connector) => (c.id === "injected" ? "Browser wallet" : c.id === "coinbaseWalletSDK" && phone ? "Coinbase Smart Wallet" : c.name);
   const icon = (c: Connector) => c.icon ?? iconSrc(WALLET_ICONS[c.id]);
 
   if (isConnected && address) {
@@ -55,13 +61,13 @@ export function ConnectSheet({ wrongChain, chainName, onSwitch, switching }: { w
         {open && (
           <div className="sheet-body">
             <div className="sheet-head"><h2 id="connect-title">Connect a wallet</h2><button className="x" aria-label="Close" onClick={close}>×</button></div>
-            {mobile && OPEN_IN.map((w) => (
+            {deepLinks && OPEN_IN.map((w) => (
               <a key={w.id} className="row" href={w.href(location.href)}>
                 <span className="ic"><img width={28} height={28} src={iconSrc(WALLET_ICONS[w.id])} alt="" /></span>
                 <span>Open in {w.name}</span>
               </a>
             ))}
-            {listed.filter((c) => !mobile || c.type !== "injected").map((c) => (
+            {listed.map((c) => (
               <button key={c.uid} className="row" onClick={() => connect({ connector: c })} disabled={isPending}>
                 <span className="ic">{icon(c) ? <img width={28} height={28} src={icon(c)} alt="" /> : null}</span>
                 <span>{label(c)}{isPending && variables?.connector === c ? " · opening…" : ""}</span>

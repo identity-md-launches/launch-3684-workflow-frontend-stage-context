@@ -18,8 +18,8 @@
       "sha256": "9891ef4a156fb9eea0e45f3ee051f706e98e35187adc09fef23137c6832abb32"
     },
     {
-      "path": "assets/index-CiYsjWTk.js",
-      "sha256": "943ea8d6a8ccc71049954bb49188c0219f6f16656ece1f0e11b38d36a14ccfb1"
+      "path": "assets/index-RjUO7DwL.js",
+      "sha256": "624afb037a713baf59ac3a6f67a29ce2232f5d1acb7fe07e73891adf894e895f"
     },
     {
       "path": "assets/index-qB1bBcWC.css",
@@ -34,8 +34,8 @@
       "sha256": "8a2ede4a518ae0f9965bc751082195939118c5674a549f484506c5ee0a493454"
     },
     {
-      "path": "assets/vendor-CiAr1iKc.js",
-      "sha256": "c11193a4e1517f1e895897950f727c76b1840e45d86c2489e49508316f2beb43"
+      "path": "assets/vendor-6cnWplrE.js",
+      "sha256": "eae71b8d0632666a39e0d1ff03e26957a5663c7a2549e3134438f35bb966d976"
     },
     {
       "path": "basis/basis_transcoder.js",
@@ -51,7 +51,7 @@
     },
     {
       "path": "index.html",
-      "sha256": "4ac09ad8276cd3ae7ec04857222f62f83c5da95cb725af496ca8c2fa7b930a62"
+      "sha256": "9821221395c28e2818725fa8f45eabbc15f98b0606047687684919bf6c61907c"
     },
     {
       "path": "models/balsam-fir-lod0.glb",

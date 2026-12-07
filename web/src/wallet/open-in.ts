@@ -13,5 +13,7 @@ export const OPEN_IN: ReadonlyArray<{ id: string; name: string; href: (url: stri
   { id: "phantom", name: "Phantom", href: (url) => `https://phantom.app/ul/browse/${encodeURIComponent(url)}?ref=${encodeURIComponent(new URL(url).origin)}` },
 ];
 
-/** A phone or tablet browser with no injected provider is the case the links exist for. */
-export const isMobileBrowser = () => /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !(window as unknown as { ethereum?: unknown }).ethereum;
+/** A phone or tablet browser. */
+export const isPhoneBrowser = () => /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+/** A legacy window.ethereum provider is present (a wallet's own in-app browser usually sets one). */
+export const hasLegacyProvider = () => !!(window as unknown as { ethereum?: unknown }).ethereum;

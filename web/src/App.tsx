@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAccount, useWalletClient } from "wagmi";
 import type { Address, Hash, PublicClient } from "viem";
 import { KINDS, MODEL_CREDIT, MODEL_LOD_URLS, REFRESH_MS, SLOT_FILE_URL, type Runtime } from "./config";
-import { cancelledMessage, makePublicClient, readAccount, readTree, readWishes, sendTx, switchToChain, watchTx, type AccountState, type Eip1193, type Ornament, type TreeState, type TxPhase, type TxRequest } from "./chain";
+import { BlockChangedError, cancelledMessage, makePublicClient, readAccount, readTree, readWishes, sendTx, switchToChain, watchTx, type AccountState, type Eip1193, type Ornament, type TreeState, type TxPhase, type TxRequest } from "./chain";
 import { colorToHex, explainError, formatDuration, formatEth, formatUtc, hexToColor, sha256Hex, short, utf8Bytes, validAddress, ZERO, ZERO32 } from "./lib";
 import { TreeScene } from "./scene/TreeScene";
 import { fixtureOrnaments, loadSlots, parseSlot, type LoadedSlots } from "./scene/slots";
@@ -247,16 +247,35 @@ function HangForm(p: {
     [!p.ready, "Waiting for the wallet…"],
   ]);
 
+  // One availability check at a time. Any change to the slot field, the selection or anything else
+  // the purchase would send (or leaving this tab) invalidates the check in flight, so its answer can
+  // never open the wallet for a request the buyer no longer sees.
+  const [checking, setChecking] = useState(false);
+  const checkSeq = useRef(0);
+  const inFlight = useRef(false); // synchronous guard: a double click lands before the re-render
+  const invalidateCheck = () => { checkSeq.current++; inFlight.current = false; setChecking(false); };
+  useEffect(() => invalidateCheck, [slot, slotText, kind, color, wish, ref]);
+  const latest = useRef({ slot, slotText, kind, color, wish, ref, reason, busy: p.busy, run: p.run });
+  latest.current = { slot, slotText, kind, color, wish, ref, reason, busy: p.busy, run: p.run };
+
   const buy = async () => {
     // the field is the source: buy only the slot the buyer can see, and only when it is the selection
-    if (slot == null || price == null || parseSlot(slotText) !== slot || p.bySlot.has(slot)) return;
-    setCheckErr(""); setRaceMsg("");
+    if (inFlight.current || checking || p.busy || reason || slot == null || price == null || parseSlot(slotText) !== slot || p.bySlot.has(slot)) return;
+    const req = { slot, slotText, kind, color, wish, ref };
+    const seq = ++checkSeq.current;
+    inFlight.current = true; setCheckErr(""); setRaceMsg(""); setChecking(true);
     // read the slot again right before signing: another buyer may have taken it
     let fresh: readonly [Address];
     try { fresh = (await p.client.readContract({ address: p.rt.address, abi: p.rt.abi, functionName: "ornaments", args: [slot] } as never)) as readonly [Address]; }
-    catch { setCheckErr("Could not check this slot. Try again."); return; }
+    catch { if (seq === checkSeq.current) { inFlight.current = false; setChecking(false); setCheckErr("Could not check this slot. Try again."); } return; }
+    // the form changed while the read was out: this answer is for a request nobody is making now
+    const now = latest.current;
+    if (seq !== checkSeq.current) return;
+    inFlight.current = false; setChecking(false);
+    if (now.reason || now.busy || now.slot !== req.slot || now.slotText !== req.slotText || parseSlot(now.slotText) !== req.slot || now.kind !== req.kind
+      || now.color !== req.color || now.wish !== req.wish || now.ref !== req.ref) return;
     if (fresh[0] !== ZERO) { alertSlot(); return; }
-    await p.run({ label: `Buy ${KINDS[kind - 1].name.toLowerCase()} for slot ${slot}`, functionName: "buy", args: [slot, kind, hexToColor(color), wish, ref === "" ? ZERO : ref], value: price });
+    await now.run({ label: `Buy ${KINDS[req.kind - 1].name.toLowerCase()} for slot ${req.slot}`, functionName: "buy", args: [req.slot, req.kind, hexToColor(req.color), req.wish, req.ref === "" ? ZERO : req.ref], value: price });
   };
   const [raceMsg, setRaceMsg] = useState("");
   const alertSlot = () => setRaceMsg("Someone just took this slot. Pick another.");
@@ -273,7 +292,7 @@ function HangForm(p: {
         <label>Color<input type="color" value={color} onChange={(e) => setColor(e.target.value)} /></label>
         <label>Slot
           <input inputMode="numeric" value={slotText} placeholder="0–9999" aria-invalid={slotBad} aria-describedby="buy-note" onChange={(e) => {
-            setSlotText(e.target.value); setRaceMsg(""); setCheckErr("");
+            invalidateCheck(); setSlotText(e.target.value); setRaceMsg(""); setCheckErr("");
             const n = parseSlot(e.target.value);
             if (n == null) p.clearSelected(); else p.setSelected(n);
           }} />
@@ -282,11 +301,11 @@ function HangForm(p: {
       <label>Wish <span className="hint">optional, {bytes}/280 bytes</span>
         <textarea rows={2} value={wish} onChange={(e) => setWish(e.target.value)} placeholder="May everyone get home safe this winter" aria-invalid={bytes > 280} />
       </label>
-      <button className="btn btn-primary wide" disabled={!!reason || p.busy} onClick={buy}>
+      <button className="btn btn-primary wide" disabled={!!reason || p.busy || checking} onClick={buy}>
         Buy for {price != null ? formatEth(price) : "…"}
       </button>
       {checkErr ? <p id="buy-note" className="note err" role="alert">{checkErr}</p>
-        : <p id="buy-note" className="note" role="status">{raceMsg || reason || "Gas is extra. Your address, ornament, color, slot and wish are public and permanent on the chain."}</p>}
+        : <p id="buy-note" className="note" role="status">{checking ? "Checking slot availability…" : raceMsg || reason || "Gas is extra. Your address, ornament, color, slot and wish are public and permanent on the chain."}</p>}
       <button className="btn btn-ghost" aria-pressed={picking} onClick={() => setPicking(!picking)} disabled={!p.slots}>{picking ? "Done picking" : "Pick a free slot on the tree"}</button>
       <label>Referrer <span className="hint">optional; must already own an ornament</span>
         <input value={ref} onChange={(e) => setRef(e.target.value.trim())} placeholder="0x…" spellCheck={false} aria-invalid={refBad} />
@@ -453,11 +472,15 @@ function ExportPanel({ rt, client, tree }: { rt: Runtime; client: PublicClient; 
     if (!tree) return;
     setState("Reading every wish at the confirmed block…");
     try {
-      const wishes = await readWishes(client, rt, tree.blockNumber);
-      const body = { chainId: rt.chain.id, contract: rt.address, blockNumber: tree.blockNumber.toString(), blockHash: tree.blockHash,
-        deadline: tree.deadline.toString(), afterDeadline: tree.deadline > 0n && tree.blockTime >= tree.deadline,
-        judgingPolicySha256: tree.judgingPolicySha256, judgingPolicyURI: tree.judgingPolicyURI,
-        wishes: wishes.map((w) => ({ id: w.id, text: w.wish })) };
+      // the count and every page are read at this exact hash; a replaced block aborts the download
+      const snap = { number: tree.blockNumber, hash: tree.blockHash };
+      setDigest("");
+      const w = await readWishes(client, rt, snap);
+      const wishes = w.wishes;
+      const body = { chainId: rt.chain.id, contract: rt.address, blockNumber: w.blockNumber.toString(), blockHash: w.blockHash,
+        deadline: w.deadline.toString(), afterDeadline: w.deadline > 0n && w.blockTime >= w.deadline,
+        judgingPolicySha256: w.judgingPolicySha256, judgingPolicyURI: w.judgingPolicyURI,
+        wishes: wishes.map((x) => ({ id: x.id, text: x.wish })) };
       const wishesDigest = await sha256Hex(new TextEncoder().encode(JSON.stringify(body.wishes)));
       const bytes = new TextEncoder().encode(JSON.stringify({ ...body, wishesSha256: wishesDigest }, null, 2));
       const d = await sha256Hex(bytes);
@@ -467,7 +490,7 @@ function ExportPanel({ rt, client, tree }: { rt: Runtime; client: PublicClient; 
       a.download = `imd-tree-wishes-${tree.blockNumber}.json`;
       a.click();
       setState(`Exported ${wishes.length} wishes at block ${tree.blockNumber}.`);
-    } catch (e) { setState(explainError(e)); }
+    } catch (e) { setState(e instanceof BlockChangedError ? e.message : explainError(e)); }
   };
   return (
     <section aria-labelledby="export-h">
