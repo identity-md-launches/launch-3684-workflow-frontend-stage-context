@@ -3,6 +3,7 @@
 // snow, warm lights, gifts, the unsold IMD topper and a subtle bloom.
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { KTX2Loader } from "three/examples/jsm/loaders/KTX2Loader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
@@ -10,7 +11,10 @@ import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
-import type { SlotFile } from "./slots";
+import { pickSlot, type SlotFile } from "./slots";
+
+/** Same-origin Basis Universal transcoder (copied from three/examples/jsm/libs/basis at build). */
+export const BASIS_TRANSCODER_PATH = "./basis/";
 
 export interface SceneOrnament { slot: number; kind: number; color: number }
 export interface SceneStats { drawCalls: number; triangles: number; lod: number }
@@ -77,6 +81,11 @@ export class TreeScene {
   /** per kind: [near, far] instanced meshes; instance index i maps to slotsByKind[kind][i] */
   private kindMeshes = new Map<number, [THREE.InstancedMesh, THREE.InstancedMesh]>();
   private slotsByKind = new Map<number, number[]>();
+  private soldSlots: number[] = [];
+  /** Unobstructed part of the canvas in CSS px (between the header and the panel). */
+  private visible: { x0: number; y0: number; x1: number; y1: number } | null = null;
+  private focused = false;
+  private ktx2: KTX2Loader | null = null;
   private markers: THREE.InstancedMesh | null = null;
   private preview: THREE.Mesh | null = null;
   private highlight: THREE.Mesh;
@@ -147,7 +156,8 @@ export class TreeScene {
   }
 
   async loadTree(urls: readonly string[], onProgress?: (p: number) => void) {
-    const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+    this.ktx2 = new KTX2Loader().setTranscoderPath(BASIS_TRANSCODER_PATH).detectSupport(this.renderer);
+    const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).setKTX2Loader(this.ktx2);
     const [near, far] = await Promise.all(urls.map((u, i) => loader.loadAsync(u, (e) => i === 0 && e.total && onProgress?.(e.loaded / e.total))));
     for (const [gltf, dist] of [[near, 0], [far, 22]] as const) {
       gltf.scene.traverse((o) => {
@@ -175,9 +185,8 @@ export class TreeScene {
   /** Rebuild all ornaments from confirmed chain state (or a labelled fixture). */
   setOrnaments(list: SceneOrnament[]) {
     if (!this.slots) return;
-    for (const [near, far] of this.kindMeshes.values()) { this.ornamentLod.remove(near.parent!); near.dispose(); far.dispose(); }
-    this.ornamentLod.levels.length = 0;
-    this.kindMeshes.clear(); this.slotsByKind.clear();
+    this.clearOrnamentLevels();
+    this.soldSlots = list.map((o) => o.slot);
     const nearGroup = new THREE.Group(), farGroup = new THREE.Group();
     const byKind = new Map<number, SceneOrnament[]>();
     for (const o of list) { if (!byKind.has(o.kind)) byKind.set(o.kind, []); byKind.get(o.kind)!.push(o); }
@@ -213,6 +222,53 @@ export class TreeScene {
     }
   }
 
+  /** Remove every previous ornament LOD group (near and far) and free its GPU resources. */
+  private clearOrnamentLevels() {
+    const materials = new Set<THREE.Material>();
+    for (const level of this.ornamentLod.levels) {
+      this.ornamentLod.remove(level.object);
+      level.object.traverse((o) => {
+        const im = o as THREE.InstancedMesh;
+        if (!im.isInstancedMesh) return;
+        im.geometry.dispose(); materials.add(im.material as THREE.Material); im.dispose();
+      });
+    }
+    for (const m of materials) m.dispose();
+    this.ornamentLod.levels.length = 0;
+    this.kindMeshes.clear(); this.slotsByKind.clear();
+  }
+
+  /** Visible ornament instances in each ornament LOD level (for checks). */
+  ornamentCounts() {
+    return { children: this.ornamentLod.children.length, levels: this.ornamentLod.levels.map((l) => l.object.children.reduce((n, c) => n + (c as THREE.InstancedMesh).count, 0)) };
+  }
+
+  /**
+   * Tell the scene which part of the canvas is not covered by the header and the panel. A focused
+   * slot is projected into the centre of that area and framed to fit its height.
+   */
+  setObstructions(headerBottom: number, panel: { left: number; top: number; width: number } | null) {
+    const w = this.canvas.clientWidth || innerWidth, h = this.canvas.clientHeight || innerHeight;
+    let x1 = w, y1 = h;
+    if (panel && panel.width > 0) { if (panel.width >= w * 0.6) y1 = Math.max(headerBottom + 80, panel.top); else x1 = Math.max(80, panel.left); }
+    this.visible = { x0: 0, y0: Math.max(0, headerBottom), x1, y1 };
+    this.applyViewOffset();
+  }
+
+  private applyViewOffset() {
+    const w = this.canvas.clientWidth || innerWidth, h = this.canvas.clientHeight || innerHeight, v = this.visible;
+    if (!this.focused || !v) { this.camera.clearViewOffset(); return; }
+    const cx = (v.x0 + v.x1) / 2, cy = (v.y0 + v.y1) / 2;
+    this.camera.setViewOffset(w, h, w / 2 - cx, h / 2 - cy, w, h);
+  }
+
+  /** Where a world point lands on the canvas in CSS px (for checks). */
+  project(x: number, y: number, z: number) {
+    this.camera.updateMatrixWorld();
+    const p = new THREE.Vector3(x, y, z).project(this.camera), r = this.canvas.getBoundingClientRect();
+    return { x: r.left + ((p.x + 1) / 2) * r.width, y: r.top + ((1 - p.y) / 2) * r.height };
+  }
+
   setPickEmpty(on: boolean) { this.pickEmpty = on; if (this.markers) this.markers.visible = on; }
 
   setPreview(slot: number | null, kind: number, color: number) {
@@ -237,15 +293,21 @@ export class TreeScene {
     this.highlight.visible = true;
     if (!fly) return;
     const out = new THREE.Vector3(pos.x, 0, pos.z).normalize();
+    // Frame about 0.5 model units above and below the slot inside the unobstructed height.
+    const h = this.canvas.clientHeight || innerHeight, v = this.visible;
+    const visFrac = v ? Math.max(0.15, (v.y1 - v.y0) / h) : 1;
+    const dist = Math.min(4.5, Math.max(1.0, 0.5 / (Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) * visFrac)));
     this.controls.autoRotate = false;
+    this.focused = true;
+    this.applyViewOffset();
     this.controls.target.copy(pos);
-    this.camera.position.copy(pos).addScaledVector(out, 1.4).add(new THREE.Vector3(0, 0.25, 0));
+    this.camera.position.copy(pos).addScaledVector(out, dist).add(new THREE.Vector3(0, dist * 0.18, 0));
     this.controls.update();
   }
 
-  resetView() { this.controls.target.set(0, 5, 0); this.camera.position.set(0, 6.2, 17); this.controls.update(); }
+  resetView() { this.focused = false; this.applyViewOffset(); this.controls.target.set(0, 5, 0); this.camera.position.set(0, 6.2, 17); this.controls.update(); }
 
-  /** Map a screen point to a slot via per-instance raycasting; the same index map serves both LODs. */
+  /** Map a screen point to a slot: Raycaster builds the ray, pickSlot resolves it (same at every LOD). */
   pickAt(clientX: number, clientY: number) {
     const rect = this.canvas.getBoundingClientRect();
     const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
@@ -254,20 +316,13 @@ export class TreeScene {
     if (hit) this.onPick(hit.slot, hit.sold);
   }
 
-  pickRay(ray: THREE.Ray, level?: number): { slot: number; sold: boolean } | null {
-    this.raycaster.ray.copy(ray);
-    const lvl = level ?? this.ornamentLod.getCurrentLevel();
-    const group = this.ornamentLod.levels[lvl]?.object;
-    const targets: THREE.Object3D[] = group ? [...group.children] : [];
-    if (this.pickEmpty && this.markers) targets.push(this.markers);
-    const hits = this.raycaster.intersectObjects(targets, false);
-    for (const h of hits) {
-      if (h.instanceId == null) continue;
-      if (h.object === this.markers) return { slot: h.instanceId, sold: false };
-      const slot = this.slotsByKind.get(h.object.userData.kind as number)?.[h.instanceId];
-      if (slot != null) return { slot, sold: true };
-    }
-    return null;
+  /** `level` is accepted for checks and ignored: picking never depends on the drawn LOD. */
+  pickRay(ray: THREE.Ray, _level?: number): { slot: number; sold: boolean } | null {
+    if (!this.slots) return null;
+    const sold = new Set(this.soldSlots);
+    const candidates: number[] = this.pickEmpty ? Array.from({ length: this.slots.count }, (_, i) => i) : this.soldSlots;
+    const slot = pickSlot([ray.origin.x, ray.origin.y, ray.origin.z], [ray.direction.x, ray.direction.y, ray.direction.z], this.slots.slots, candidates);
+    return slot == null ? null : { slot, sold: sold.has(slot) };
   }
 
   stats(): SceneStats {
@@ -328,6 +383,7 @@ export class TreeScene {
     this.bloom.resolution.set(w / 2, h / 2);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.applyViewOffset();
   };
 
   private last = performance.now();
@@ -351,5 +407,5 @@ export class TreeScene {
     this.composer.render();
   };
 
-  dispose() { this.running = false; cancelAnimationFrame(this.frame); removeEventListener("resize", this.resize); this.controls.dispose(); this.renderer.dispose(); }
+  dispose() { this.running = false; cancelAnimationFrame(this.frame); removeEventListener("resize", this.resize); this.controls.dispose(); this.ktx2?.dispose(); this.renderer.dispose(); }
 }

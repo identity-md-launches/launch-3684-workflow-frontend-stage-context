@@ -18,24 +18,32 @@
       "sha256": "9891ef4a156fb9eea0e45f3ee051f706e98e35187adc09fef23137c6832abb32"
     },
     {
-      "path": "assets/index-CMctE7dk.js",
-      "sha256": "ad341e3caad4a31475c31ee015786adacf9c927798ba3032b7a816f74cfc0c2e"
+      "path": "assets/index-CiYsjWTk.js",
+      "sha256": "943ea8d6a8ccc71049954bb49188c0219f6f16656ece1f0e11b38d36a14ccfb1"
     },
     {
-      "path": "assets/index-CUn2VR2K.css",
-      "sha256": "25d4be37bb4dba8357cdbcfcd9e5dd5c38fd5642b4bce031caf045e6ad3b2542"
+      "path": "assets/index-qB1bBcWC.css",
+      "sha256": "3ee6b62477731c0458c9d8edf43361f4ef738d1c6f1bda8998a9d44dcd2c5da8"
     },
     {
       "path": "assets/rolldown-runtime-BLXQ4ufn.js",
       "sha256": "a48dc314a578fa826f7bf2a99d74dd7a1459021e1a723eaf44bf290ec0e676d6"
     },
     {
-      "path": "assets/three-uGRiYoPH.js",
-      "sha256": "36dcd828b716fdbe7f07a09ac6a2d2327c8743bb1bb8727d82c511822469e7f6"
+      "path": "assets/three-C_ZNNjHc.js",
+      "sha256": "8a2ede4a518ae0f9965bc751082195939118c5674a549f484506c5ee0a493454"
     },
     {
       "path": "assets/vendor-CiAr1iKc.js",
       "sha256": "c11193a4e1517f1e895897950f727c76b1840e45d86c2489e49508316f2beb43"
+    },
+    {
+      "path": "basis/basis_transcoder.js",
+      "sha256": "8478b5b6d6b74e7d3082b89f6417321d8d1dc0307f2b30d4484bb11b441696a1"
+    },
+    {
+      "path": "basis/basis_transcoder.wasm",
+      "sha256": "6cf17dc889352c42e9acf8897107978d127005fe3386c36a0e3845e27967630a"
     },
     {
       "path": "favicon.svg",
@@ -43,23 +51,23 @@
     },
     {
       "path": "index.html",
-      "sha256": "5063207a3e1a2f22707e12ec9b8e1b35d13db63bceb28f9b8af0284cd256680f"
+      "sha256": "4ac09ad8276cd3ae7ec04857222f62f83c5da95cb725af496ca8c2fa7b930a62"
     },
     {
       "path": "models/balsam-fir-lod0.glb",
-      "sha256": "4d1e034ee21d60c03846e12bcdb376bc33c5910892e2a1db10443da693794f6f"
+      "sha256": "18de3e9e37b2b7f4c2a50b594a710fc5c1c9fffad4c57e3199470b2acf7fd7c1"
     },
     {
       "path": "models/balsam-fir-lod1.glb",
-      "sha256": "fea9f975e9da84bf9a532850cfc71e12a60868446e3787378dcf49862f70fe1e"
+      "sha256": "9f7c1e03450b99b310f8c301a12bcf23f466a68dda92918870f0fff98db3f2db"
     },
     {
       "path": "og.png",
-      "sha256": "c2abf8456efdf95e596ca42a1550b0b1b53f1c4f41d6eb6e8b92ad4313e21f27"
+      "sha256": "2b07809fd0a7793e45c22a45a9337a5824dc2aa6798e27da314848a18f4f763e"
     },
     {
       "path": "slots/slots-v1.json",
-      "sha256": "580e02523d25200c4117cdd06a4b6b8edc2088d53a0a56580d61327828a3d8b0"
+      "sha256": "e8b16598b7864600bfb8335ce697cf065409d7954572bcf8b4aa48b835aadec7"
     }
   ],
   "network": {

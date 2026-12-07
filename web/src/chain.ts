@@ -104,6 +104,8 @@ export type TxPhase =
   | { phase: "replaced"; label: string; hash: Hash; reason: string }
   | { phase: "done"; label: string; hash: Hash; block: bigint; summary: string[] }
   | { phase: "reverted"; label: string; hash: Hash; block: bigint }
+  /** The wallet replaced the transaction with a cancellation (or a different call) that was mined: the action did not happen. */
+  | { phase: "cancelled"; label: string; hash: Hash; block: bigint; message: string }
   | { phase: "error"; label: string; message: string };
 
 export interface TxRequest { label: string; functionName: string; args?: readonly unknown[]; value?: bigint }
@@ -124,19 +126,51 @@ export async function sendTx(
   onPhase({ phase: "signing", label: req.label });
   const hash = await wallet.writeContract(request as never);
   onPhase({ phase: "pending", label: req.label, hash });
-  let finalHash = hash;
+  return watchTx(client, rt, { hash, label: req.label, functionName: req.functionName }, onPhase);
+}
+
+export interface WatchedTx { hash: Hash; label: string; functionName: string }
+
+/** What a mined cancellation or different replacement means for this action, in plain words. */
+export function cancelledMessage(functionName: string, reason: string) {
+  const what = reason === "cancelled" ? "cancelled in your wallet" : "replaced in your wallet by a different transaction";
+  switch (functionName) {
+    case "buy": return `Purchase ${what}. No ornament was bought.`;
+    case "submitWish": return `Wish ${what}. No wish was entered.`;
+    case "claim": return `Claim ${what}. Nothing was sent.`;
+    case "refund": return `Refund ${what}. Nothing was credited.`;
+    default: return `Transaction ${what}. This action was not done.`;
+  }
+}
+
+/**
+ * Wait for a sent transaction's receipt and report it. A speed-up (viem reason "repriced": same call,
+ * new fee) still completes the action; a mined cancellation ("cancelled") or a different call in the
+ * same nonce ("replaced") ends as "cancelled" with the replacement's receipt, never as done. Used for
+ * new transactions and for one resumed after a reload.
+ */
+export async function watchTx(
+  client: PublicClient, rt: Runtime, tx: WatchedTx, onPhase: (p: TxPhase) => void,
+): Promise<TransactionReceipt> {
+  let replacedBy: { hash: Hash; reason: string } | null = null;
   const receipt = await client.waitForTransactionReceipt({
-    hash, confirmations: 1, timeout: 15 * 60_000,
+    hash: tx.hash, confirmations: 1, timeout: 15 * 60_000,
     onReplaced: (rep) => {
-      finalHash = rep.transaction.hash;
-      onPhase({ phase: "replaced", label: req.label, hash: rep.transaction.hash, reason: rep.reason });
+      replacedBy = { hash: rep.transaction.hash, reason: rep.reason };
+      onPhase({ phase: "replaced", label: tx.label, hash: rep.transaction.hash, reason: rep.reason });
     },
   });
-  if (receipt.status !== "success") {
-    onPhase({ phase: "reverted", label: req.label, hash: receipt.transactionHash ?? finalHash, block: receipt.blockNumber });
+  const rep = replacedBy as { hash: Hash; reason: string } | null;
+  const finalHash = receipt.transactionHash ?? rep?.hash ?? tx.hash;
+  if (rep && rep.reason !== "repriced") {
+    onPhase({ phase: "cancelled", label: tx.label, hash: finalHash, block: receipt.blockNumber, message: cancelledMessage(tx.functionName, rep.reason) });
     return receipt;
   }
-  onPhase({ phase: "done", label: req.label, hash: receipt.transactionHash, block: receipt.blockNumber, summary: summarizeReceipt(rt, receipt) });
+  if (receipt.status !== "success") {
+    onPhase({ phase: "reverted", label: tx.label, hash: finalHash, block: receipt.blockNumber });
+    return receipt;
+  }
+  onPhase({ phase: "done", label: tx.label, hash: finalHash, block: receipt.blockNumber, summary: summarizeReceipt(rt, receipt) });
   return receipt;
 }
 

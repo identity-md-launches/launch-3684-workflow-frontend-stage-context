@@ -15,14 +15,15 @@ export function ConnectSheet({ wrongChain, chainName, onSwitch, switching }: { w
   const { disconnect } = useDisconnect();
   const [open, setOpen] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
-  const sheet = useRef<HTMLDivElement>(null);
-  const close = () => { setOpen(false); reset(); opener.current?.focus(); };
+  const sheet = useRef<HTMLDialogElement>(null);
+  const close = () => { setOpen(false); reset(); };
+  // A native modal dialog: drawn in the top layer above the header and the panel, the rest of the
+  // page is inert while it is open (Tab stays inside), Escape closes it, focus returns to Connect.
   useEffect(() => {
-    if (!open) return;
-    sheet.current?.querySelector<HTMLElement>("button, a")?.focus();
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
-    addEventListener("keydown", onKey);
-    return () => removeEventListener("keydown", onKey);
+    const d = sheet.current;
+    if (!d) return;
+    if (open && !d.open) { d.showModal(); d.querySelector<HTMLElement>(".row")?.focus(); }
+    if (!open && d.open) { d.close(); opener.current?.focus(); }
   }, [open]);
   useEffect(() => { if (isConnected) setOpen(false); }, [isConnected]);
 
@@ -39,9 +40,20 @@ export function ConnectSheet({ wrongChain, chainName, onSwitch, switching }: { w
   return (
     <>
       <button ref={opener} className="btn btn-primary" onClick={() => setOpen(true)}>Connect</button>
-      {open && (
-        <div className="sheet-bg" onClick={close}>
-          <div ref={sheet} className="sheet" role="dialog" aria-modal="true" aria-labelledby="connect-title" onClick={(e) => e.stopPropagation()}>
+      <dialog ref={sheet} className="sheet" aria-labelledby="connect-title"
+        onCancel={(e) => { e.preventDefault(); close(); }}
+        onClick={(e) => { if (e.target === e.currentTarget) close(); /* backdrop */ }}
+        onKeyDown={(e) => {
+          // keep Tab cycling inside the dialog instead of leaving to the browser UI
+          if (e.key !== "Tab") return;
+          const f = [...e.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), a[href]")];
+          if (!f.length) return;
+          const i = f.indexOf(document.activeElement as HTMLElement);
+          if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus(); }
+          else if (!e.shiftKey && i === f.length - 1) { e.preventDefault(); f[0].focus(); }
+        }}>
+        {open && (
+          <div className="sheet-body">
             <div className="sheet-head"><h2 id="connect-title">Connect a wallet</h2><button className="x" aria-label="Close" onClick={close}>×</button></div>
             {mobile && OPEN_IN.map((w) => (
               <a key={w.id} className="row" href={w.href(location.href)}>
@@ -57,8 +69,8 @@ export function ConnectSheet({ wrongChain, chainName, onSwitch, switching }: { w
             ))}
             {error && <p className="note" role="status">{explainError(error)}</p>}
           </div>
-        </div>
-      )}
+        )}
+      </dialog>
     </>
   );
 }

@@ -1,16 +1,22 @@
 // Builds the bundled 3D assets and the versioned slot file from the pinned Balsam Fir source.
 //   node scripts/build-assets.mjs
 // Input:  assets-src/balsam-fir.glb ("Balsam Fir" by vinish.dev, CC BY 4.0), SHA-256 checked below.
-// Output: public/models/balsam-fir-lod0.glb  full geometry, meshopt-compressed (EXT_meshopt_compression)
-//         public/models/balsam-fir-lod1.glb  simplified geometry for distant views, meshopt-compressed
+// Output: public/models/balsam-fir-lod0.glb  full geometry, meshopt-compressed (EXT_meshopt_compression),
+//                                             KTX2 textures (KHR_texture_basisu)
+//         public/models/balsam-fir-lod1.glb  distant-view LOD: needles and cones simplified, the woody
+//                                             Trunk mesh (branches the slots hang on) kept unsimplified
+//         Textures in both LODs: bark colour ETC1S; needle colour+alpha and bark normal map UASTC.
 //         public/slots/slots-v1.json         10,000 branch-attached ornament records, IDs 0-9999
 // Every step is deterministic: running it twice gives the same bytes.
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { NodeIO } from "@gltf-transform/core";
 import { ALL_EXTENSIONS } from "@gltf-transform/extensions";
-import { meshopt, simplify, weld, dedup, prune } from "@gltf-transform/functions";
+import { meshopt, simplifyPrimitive, weldPrimitive, dedup, prune } from "@gltf-transform/functions";
 import { MeshoptEncoder, MeshoptSimplifier } from "meshoptimizer";
+import { ktx2 } from "ktx2-encoder/gltf-transform";
+import jpeg from "jpeg-js";
+import { PNG } from "pngjs";
 
 const SOURCE = "assets-src/balsam-fir.glb";
 const SOURCE_SHA256 = "a0609f002e1603427765f3948b9fc891d5df4b16503a56df71ca4171d1b558b8";
@@ -25,10 +31,35 @@ await MeshoptSimplifier.ready;
 const io = new NodeIO().registerExtensions(ALL_EXTENSIONS).registerDependencies({ "meshopt.encoder": MeshoptEncoder });
 
 // ---------- LODs ----------
+// JPEG/PNG -> RGBA for the Basis encoder (pure JS, deterministic).
+const imageDecoder = async (buf) => {
+  const b = Buffer.from(buf);
+  if (b[0] === 0x89 && b[1] === 0x50) { const png = PNG.sync.read(b); return { data: new Uint8Array(png.data), width: png.width, height: png.height }; }
+  const img = jpeg.decode(b, { useTArray: true, formatAsRGBA: true }); return { data: img.data, width: img.width, height: img.height };
+};
+const KTX_COMMON = { imageDecoder, isKTX2File: true, generateMipmap: true, enableDebug: false };
+const textureTransforms = [
+  // bark colour: ETC1S (sRGB)
+  ktx2({ ...KTX_COMMON, pattern: /^firBark$/, isUASTC: false, qualityLevel: 160, compressionLevel: 2, isInputSRGB: true, isSetKTX2SRGBTransferFunc: true }),
+  // bark normal map: UASTC, linear, normal-map tuning, Zstandard supercompression
+  ktx2({ ...KTX_COMMON, pattern: /^firBark_normal$/, isUASTC: true, isNormalMap: true, isInputSRGB: false, isSetKTX2SRGBTransferFunc: false, isPerceptual: false, needSupercompression: true, uastcLDRQualityLevel: 2 }),
+  // needle colour + alpha cut-out: UASTC (sRGB) keeps the alpha edges clean
+  ktx2({ ...KTX_COMMON, pattern: /^firNeedles$/, isUASTC: true, isInputSRGB: true, isSetKTX2SRGBTransferFunc: true, needSupercompression: true, uastcLDRQualityLevel: 2 }),
+];
+
 async function writeLod(ratio, out) {
   const doc = await io.readBinary(new Uint8Array(src));
   doc.getRoot().getAsset().extras = { modifiedBy: "IMD Christmas Tree build-assets.mjs", license: "CC BY 4.0", source: "https://vinish.dev/free-3d-models/conifers#balsam-fir" };
-  if (ratio < 1) await doc.transform(weld(), simplify({ simplifier: MeshoptSimplifier, ratio, error: 0.004, lockBorder: true }));
+  if (ratio < 1) {
+    // Only foliage and cones are simplified. The Trunk mesh carries the branches every slot hangs on,
+    // so it stays identical in both LODs (branch contact and picking are the same at every distance).
+    for (const mesh of doc.getRoot().listMeshes()) {
+      if (mesh.getName() === "Trunk") continue;
+      for (const prim of mesh.listPrimitives()) { weldPrimitive(prim); simplifyPrimitive(prim, { simplifier: MeshoptSimplifier, ratio, error: 0.004, lockBorder: true }); }
+    }
+  }
+  await doc.transform(...textureTransforms);
+  for (const t of doc.getRoot().listTextures()) if (t.getMimeType() !== "image/ktx2") throw new Error(`texture ${t.getName()} was not encoded to KTX2`);
   await doc.transform(dedup(), prune(), meshopt({ encoder: MeshoptEncoder, level: "medium" }));
   const bytes = await io.writeBinary(doc);
   await writeFile(out, bytes);

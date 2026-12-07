@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAccount, useWalletClient } from "wagmi";
 import type { Address, Hash, PublicClient } from "viem";
 import { KINDS, MODEL_CREDIT, MODEL_LOD_URLS, REFRESH_MS, SLOT_FILE_URL, type Runtime } from "./config";
-import { makePublicClient, readAccount, readTree, readWishes, sendTx, summarizeReceipt, switchToChain, type AccountState, type Eip1193, type Ornament, type TreeState, type TxPhase, type TxRequest } from "./chain";
+import { cancelledMessage, makePublicClient, readAccount, readTree, readWishes, sendTx, switchToChain, watchTx, type AccountState, type Eip1193, type Ornament, type TreeState, type TxPhase, type TxRequest } from "./chain";
 import { colorToHex, explainError, formatDuration, formatEth, formatUtc, hexToColor, sha256Hex, short, utf8Bytes, validAddress, ZERO, ZERO32 } from "./lib";
 import { TreeScene } from "./scene/TreeScene";
-import { fixtureOrnaments, loadSlots, type LoadedSlots } from "./scene/slots";
+import { fixtureOrnaments, loadSlots, parseSlot, type LoadedSlots } from "./scene/slots";
 import { ConnectSheet } from "./wallet/ConnectSheet";
 
 type Tab = "hang" | "find" | "wish" | "account" | "rules" | "setup" | "export";
@@ -55,16 +55,39 @@ export function App({ rt }: { rt: Runtime }) {
   }, [client, rt, address]);
 
   useEffect(() => { refresh(); const id = setInterval(refresh, REFRESH_MS); return () => clearInterval(id); }, [refresh]);
+
+  // tell the scene which part of the canvas the header and the panel leave visible
+  useEffect(() => {
+    const top = document.querySelector<HTMLElement>(".top"), panel = document.querySelector<HTMLElement>(".panel");
+    const update = () => {
+      const p = panel?.getBoundingClientRect();
+      scene.current?.setObstructions(top?.getBoundingClientRect().bottom ?? 0, p ? { left: p.left, top: p.top, width: p.width } : null);
+    };
+    const ro = new ResizeObserver(update);
+    for (const el of [top, panel]) if (el) ro.observe(el);
+    addEventListener("resize", update); update();
+    return () => { ro.disconnect(); removeEventListener("resize", update); };
+  }, []);
   useEffect(() => { if (slots && tree && fixtureCount == null) scene.current?.setOrnaments(tree.ornaments); }, [slots, tree]);
 
   // resume a transaction that was pending when the page was closed
+  const track = useCallback((fn: string) => (p: TxPhase) => {
+    setTx(p);
+    if (p.phase === "pending") localStorage.setItem(PENDING_KEY, JSON.stringify({ hash: p.hash, label: p.label, functionName: fn }));
+    if (p.phase === "replaced") localStorage.setItem(PENDING_KEY, JSON.stringify({ hash: p.hash, label: p.label, functionName: fn, reason: p.reason }));
+    if (p.phase === "done" || p.phase === "reverted" || p.phase === "cancelled") localStorage.removeItem(PENDING_KEY);
+  }, []);
   useEffect(() => {
     const saved = localStorage.getItem(PENDING_KEY);
     if (!saved) return;
-    const { hash, label } = JSON.parse(saved) as { hash: Hash; label: string };
-    setTx({ phase: "pending", label, hash });
-    client.waitForTransactionReceipt({ hash, timeout: 10 * 60_000 })
-      .then((r) => { setTx(r.status === "success" ? { phase: "done", label, hash, block: r.blockNumber, summary: summarizeReceipt(rt, r) } : { phase: "reverted", label, hash, block: r.blockNumber }); refresh(); })
+    const { hash, label, functionName = "", reason } = JSON.parse(saved) as { hash: Hash; label: string; functionName?: string; reason?: string };
+    const onPhase = track(functionName);
+    // A cancellation or different replacement seen before the reload stays a cancellation after it.
+    const job = reason && reason !== "repriced"
+      ? (setTx({ phase: "replaced", label, hash, reason }), client.waitForTransactionReceipt({ hash, timeout: 10 * 60_000 })
+        .then((r) => onPhase({ phase: "cancelled", label, hash, block: r.blockNumber, message: cancelledMessage(functionName, reason) })))
+      : (setTx({ phase: "pending", label, hash }), watchTx(client, rt, { hash, label, functionName }, onPhase));
+    job.then(() => refresh())
       .catch((e) => setTx({ phase: "error", label, message: explainError(e) }))
       .finally(() => localStorage.removeItem(PENDING_KEY));
   }, []);
@@ -75,11 +98,7 @@ export function App({ rt }: { rt: Runtime }) {
   const run = async (req: TxRequest) => {
     if (!wallet || !ready) return;
     try {
-      await sendTx(client, wallet, rt, req, (p) => {
-        setTx(p);
-        if (p.phase === "pending" || p.phase === "replaced") localStorage.setItem(PENDING_KEY, JSON.stringify({ hash: p.hash, label: p.label }));
-        if (p.phase === "done" || p.phase === "reverted") localStorage.removeItem(PENDING_KEY);
-      });
+      await sendTx(client, wallet, rt, req, track(req.functionName));
       await refresh();
     } catch (e) { localStorage.removeItem(PENDING_KEY); setTx({ phase: "error", label: req.label, message: explainError(e) }); }
   };
@@ -131,7 +150,7 @@ export function App({ rt }: { rt: Runtime }) {
         {tx && <TxStatus tx={tx} rt={rt} onClose={() => setTx(null)} busy={busy} />}
 
         {tab === "hang" && <HangForm rt={rt} tree={tree} slots={slots} ready={ready} isConnected={isConnected} wrongChain={wrongChain} salesOpen={salesOpen} slotVerified={slotVerified}
-          selected={selected} setSelected={go} bySlot={bySlot} busy={busy} address={address} client={client} scene={scene} run={run} />}
+          selected={selected} setSelected={go} clearSelected={() => setSelected(null)} bySlot={bySlot} busy={busy} address={address} client={client} scene={scene} run={run} />}
         {tab === "find" && <FindPanel tree={tree} acct={acct} isConnected={isConnected} go={go} />}
         {tab === "wish" && <WishPanel tree={tree} acct={acct} ready={ready} salesOpen={salesOpen} busy={busy} run={run} />}
         {tab === "account" && <AccountPanel tree={tree} acct={acct} ready={ready} isConnected={isConnected} busy={busy} run={run} />}
@@ -170,7 +189,10 @@ function TxStatus({ tx, rt, onClose, busy }: { tx: TxPhase; rt: Runtime; onClose
     case "simulating": body = "Checking the transaction against current chain state…"; break;
     case "signing": body = "Confirm in your wallet."; break;
     case "pending": body = <>Waiting for the receipt. {link}</>; break;
-    case "replaced": body = <>Your wallet {tx.reason === "cancelled" ? "cancelled" : "replaced"} the transaction. Waiting for the new one. {link}</>; break;
+    case "replaced": body = tx.reason === "repriced"
+      ? <>Your wallet sped up the transaction. Waiting for its receipt. {link}</>
+      : <>Your wallet {tx.reason === "cancelled" ? "cancelled" : "replaced"} the transaction. Waiting for that to confirm. {link}</>; break;
+    case "cancelled": body = <>{tx.message} Confirmed in block {tx.block.toString()}. <a href={`${rt.explorer}/tx/${tx.hash}`} target="_blank" rel="noreferrer">View the {tx.message.includes("cancelled") ? "cancellation" : "replacement"}</a></>; break;
     case "done": body = <><ul>{tx.summary.map((s, i) => <li key={i}>{s}</li>)}</ul>Confirmed in block {tx.block.toString()}. {link}</>; break;
     case "reverted": body = <>The transaction reverted in block {tx.block.toString()}. Nothing changed. {link}</>; break;
     case "error": body = tx.message; break;
@@ -187,7 +209,7 @@ function reasonFor(conds: [boolean, string][]) { return conds.find(([bad]) => ba
 
 function HangForm(p: {
   rt: Runtime; tree: TreeState | null; slots: LoadedSlots | null; ready: boolean; isConnected: boolean; wrongChain: boolean; salesOpen: boolean; slotVerified: boolean;
-  selected: number | null; setSelected: (n: number) => void; bySlot: Map<number, Ornament>; busy: boolean; address?: Address; client: PublicClient;
+  selected: number | null; setSelected: (n: number) => void; clearSelected: () => void; bySlot: Map<number, Ornament>; busy: boolean; address?: Address; client: PublicClient;
   scene: React.MutableRefObject<TreeScene | null>; run: (r: TxRequest) => Promise<void>;
 }) {
   const [kind, setKind] = useState(1);
@@ -197,6 +219,8 @@ function HangForm(p: {
   const [picking, setPicking] = useState(false);
   const [slotText, setSlotText] = useState("");
   const slot = p.selected;
+  const typed = parseSlot(slotText);
+  const slotBad = slotText.trim() !== "" && typed == null;
   const bytes = utf8Bytes(wish);
   const price = p.tree?.prices[kind - 1];
   const taken = slot != null && p.bySlot.has(slot);
@@ -204,16 +228,19 @@ function HangForm(p: {
 
   useEffect(() => { p.scene.current?.setPickEmpty(picking); }, [picking]);
   useEffect(() => { p.scene.current?.setPreview(slot != null && !taken ? slot : null, kind, hexToColor(color)); }, [slot, kind, color, taken]);
-  useEffect(() => { if (slot != null) setSlotText(String(slot)); }, [slot]);
+  // the visible field and the selection always agree: a pick fills the field, clearing the pick clears a valid field
+  useEffect(() => { if (slot != null) setSlotText(String(slot)); else setSlotText((t) => (parseSlot(t) != null ? "" : t)); }, [slot]);
+  const [checkErr, setCheckErr] = useState("");
 
   const reason = reasonFor([
     [!p.tree, "Reading the contract…"],
+    [!!p.tree && !p.tree.launched, "The owner hasn't opened sales yet."],
+    [!!p.tree && p.tree.launched && !p.salesOpen, "The entry deadline has passed. Sales are closed."],
     [!p.isConnected, "Connect a wallet to buy."],
     [p.wrongChain, `Switch your wallet to ${p.rt.chain.name}.`],
-    [!!p.tree && !p.tree.launched, "Sales open when the owner finishes setup and launches. Nothing can be bought yet."],
-    [!!p.tree && p.tree.launched && !p.salesOpen, "The entry deadline has passed. Sales are closed."],
     [!p.slotVerified, "This site's slot file does not match the contract's slot commitment, so purchases stay off."],
-    [slot == null, "Pick a slot on the tree or type its number."],
+    [slotBad, "Enter a slot from 0 to 9999."],
+    [slot == null || typed !== slot, "Pick a slot on the tree or type its number."],
     [taken, "That slot is taken. Pick another."],
     [bytes > 280, "Shorten the wish to 280 bytes or less."],
     [refBad, "The referrer must be a full 0x address, or leave it empty."],
@@ -221,9 +248,13 @@ function HangForm(p: {
   ]);
 
   const buy = async () => {
-    if (slot == null || price == null) return;
+    // the field is the source: buy only the slot the buyer can see, and only when it is the selection
+    if (slot == null || price == null || parseSlot(slotText) !== slot || p.bySlot.has(slot)) return;
+    setCheckErr(""); setRaceMsg("");
     // read the slot again right before signing: another buyer may have taken it
-    const fresh = (await p.client.readContract({ address: p.rt.address, abi: p.rt.abi, functionName: "ornaments", args: [slot] } as never)) as readonly [Address];
+    let fresh: readonly [Address];
+    try { fresh = (await p.client.readContract({ address: p.rt.address, abi: p.rt.abi, functionName: "ornaments", args: [slot] } as never)) as readonly [Address]; }
+    catch { setCheckErr("Could not check this slot. Try again."); return; }
     if (fresh[0] !== ZERO) { alertSlot(); return; }
     await p.run({ label: `Buy ${KINDS[kind - 1].name.toLowerCase()} for slot ${slot}`, functionName: "buy", args: [slot, kind, hexToColor(color), wish, ref === "" ? ZERO : ref], value: price });
   };
@@ -232,8 +263,8 @@ function HangForm(p: {
 
   return (
     <section aria-labelledby="hang-h">
-      <h2 id="hang-h">Hang an ornament</h2>
-      <div className="grid3">
+      <h2 id="hang-h" className="sr-only">Hang an ornament</h2>
+      <div className="grid-hang">
         <label>Type
           <select value={kind} onChange={(e) => setKind(Number(e.target.value))}>
             {KINDS.map((k) => <option key={k.kind} value={k.kind}>{k.name}, {k.eth} ETH</option>)}
@@ -241,7 +272,11 @@ function HangForm(p: {
         </label>
         <label>Color<input type="color" value={color} onChange={(e) => setColor(e.target.value)} /></label>
         <label>Slot
-          <input inputMode="numeric" value={slotText} placeholder="0–9999" onChange={(e) => { setSlotText(e.target.value); setRaceMsg(""); const n = Number(e.target.value); if (e.target.value !== "" && Number.isInteger(n) && n >= 0 && n < 10000) p.setSelected(n); }} />
+          <input inputMode="numeric" value={slotText} placeholder="0–9999" aria-invalid={slotBad} aria-describedby="buy-note" onChange={(e) => {
+            setSlotText(e.target.value); setRaceMsg(""); setCheckErr("");
+            const n = parseSlot(e.target.value);
+            if (n == null) p.clearSelected(); else p.setSelected(n);
+          }} />
         </label>
       </div>
       <label>Wish <span className="hint">optional, {bytes}/280 bytes</span>
@@ -250,7 +285,8 @@ function HangForm(p: {
       <button className="btn btn-primary wide" disabled={!!reason || p.busy} onClick={buy}>
         Buy for {price != null ? formatEth(price) : "…"}
       </button>
-      <p className="note" role="status">{raceMsg || reason || "Gas is extra. Your address, ornament, color, slot and wish are public and permanent on the chain."}</p>
+      {checkErr ? <p id="buy-note" className="note err" role="alert">{checkErr}</p>
+        : <p id="buy-note" className="note" role="status">{raceMsg || reason || "Gas is extra. Your address, ornament, color, slot and wish are public and permanent on the chain."}</p>}
       <button className="btn btn-ghost" aria-pressed={picking} onClick={() => setPicking(!picking)} disabled={!p.slots}>{picking ? "Done picking" : "Pick a free slot on the tree"}</button>
       <label>Referrer <span className="hint">optional; must already own an ornament</span>
         <input value={ref} onChange={(e) => setRef(e.target.value.trim())} placeholder="0x…" spellCheck={false} aria-invalid={refBad} />
@@ -288,8 +324,9 @@ function WishPanel({ tree, acct, ready, salesOpen, busy, run }: { tree: TreeStat
   const bytes = utf8Bytes(wish);
   const reason = reasonFor([
     [!tree, "Reading the contract…"],
+    [!!tree && !tree.launched, "The owner hasn't opened wish entries yet."],
+    [!!tree && tree.launched && !salesOpen, "Entries closed at the deadline."],
     [!ready, "Connect a wallet on the right network to enter a wish."],
-    [!!tree && !salesOpen, tree?.launched ? "Entries closed at the deadline." : "Wishes open when the owner launches the tree."],
     [!!acct?.hasWish, "This address already has a judged wish. Each address gets one."],
     [wish.trim() === "", "Write a wish first."],
     [bytes > 280, "Shorten the wish to 280 bytes or less."],
